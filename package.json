@@ -10,7 +10,9 @@
     "start": "node --env-file-if-exists=.env dist/index.mjs",
     "predev": "npm run build",
     "dev": "node --env-file-if-exists=.env.local dist/index.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "register": "npm run build && pm2 start ecosystem.config.cjs",
+    "restart": "npm run build && pm2 restart discord-join-requests"
   },
   "dependencies": {
     "debug": "^4.4.0",
