@@ -1,0 +1,6 @@
+dist/
+node_modules/
+requests/
+.env
+.env.local
+sus-users.json
