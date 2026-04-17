@@ -16,7 +16,7 @@
   },
   "dependencies": {
     "debug": "^4.4.0",
-    "discord-join-requests": "file:../..",
+    "discord-join-requests": "^0.0.1",
     "discord.js-selfbot-youtsuho-v13": "^3.7.2",
     "dotenv": "^17.4.2"
   },
