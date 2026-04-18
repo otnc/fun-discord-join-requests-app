@@ -25,7 +25,7 @@ const MODERATOR_ROLES = splitCsv(process.env.MODERATOR_ROLES);
 
 if (!TOKEN || !GUILD_ID || !CHANNEL_ID) {
   console.error(
-    'Missing required environment variables: TOKEN, GUILD_ID, CHANNEL_ID.'
+    'Missing required environment variables: TOKEN, GUILD_ID, CHANNEL_ID.',
   );
   process.exit(1);
 }
@@ -64,13 +64,16 @@ async function saveRequest(id: string, data: StoredRequest): Promise<void> {
   await fs.writeFile(
     path.join(REQUESTS_DIR, `${id}.json`),
     JSON.stringify(data, null, 2),
-    'utf8'
+    'utf8',
   );
 }
 
 async function loadRequest(id: string): Promise<StoredRequest | null> {
   try {
-    const txt = await fs.readFile(path.join(REQUESTS_DIR, `${id}.json`), 'utf8');
+    const txt = await fs.readFile(
+      path.join(REQUESTS_DIR, `${id}.json`),
+      'utf8',
+    );
     return JSON.parse(txt) as StoredRequest;
   } catch {
     return null;
@@ -92,7 +95,11 @@ async function loadMessageMap(): Promise<Map<string, string>> {
 }
 
 // ---- Sus users ----
-const SUS_USERS_FILE = path.resolve(import.meta.dirname, '..', 'sus-users.json');
+const SUS_USERS_FILE = path.resolve(
+  import.meta.dirname,
+  '..',
+  'sus-users.json',
+);
 
 async function loadSusUsers(): Promise<Set<string>> {
   try {
@@ -108,7 +115,7 @@ async function saveSusUsers(users: Set<string>): Promise<void> {
   await fs.writeFile(
     SUS_USERS_FILE,
     JSON.stringify([...users], null, 2),
-    'utf8'
+    'utf8',
   );
 }
 
@@ -150,7 +157,7 @@ function formatAnswer(fr: FormResponse): string {
 
 function formatRequestMessage(
   request: JoinRequest,
-  applicant: StoredApplicant | undefined
+  applicant: StoredApplicant | undefined,
 ): string {
   const lines: string[] = [];
   lines.push('**📝 新しい参加申請 / New Join Request**', '');
@@ -164,7 +171,7 @@ function formatRequestMessage(
   }
   lines.push(`**Request ID:** \`${request.id}\``);
   lines.push(
-    `**Submitted:** <t:${Math.floor(new Date(request.created_at).getTime() / 1000)}:R>`
+    `**Submitted:** <t:${Math.floor(new Date(request.created_at).getTime() / 1000)}:R>`,
   );
   lines.push('');
 
@@ -178,10 +185,7 @@ function formatRequestMessage(
     });
   }
 
-  lines.push(
-    '',
-    '↩️ このメッセージに `y` で承認 / `n` で拒否 (reply `y` to approve, `n` to reject)'
-  );
+  lines.push('', '⭕ で承認 / ❌ で拒否 (react ⭕ to approve, ❌ to reject)');
 
   return lines.join('\n');
 }
@@ -209,11 +213,106 @@ async function main(): Promise<void> {
     console.log(`[djs] logged in as ${djs.user?.tag ?? '(unknown)'}`);
   });
 
-  jr.on('ready', () => {
+  jr.on('ready', async () => {
     console.log('[jr] join-request gateway ready');
     // Subscribe to the target guild so we receive GUILD_JOIN_REQUEST_CREATE
     jr.subscribeGuild(GUILD_ID!, CHANNEL_ID!);
     console.log(`[jr] subscribed to guild ${GUILD_ID}`);
+
+    // ---- Check pending messages for reactions added while offline ----
+    if (messageMap.size > 0) {
+      console.log(
+        `[startup] checking ${messageMap.size} pending message(s) for offline reactions...`,
+      );
+      try {
+        const channel = await djs.channels.fetch(CHANNEL_ID!);
+        if (channel?.isText()) {
+          const textChannel = channel as TextBasedChannel;
+          for (const [msgId, requestId] of [...messageMap]) {
+            try {
+              const msg = await textChannel.messages.fetch(msgId);
+              // Ensure reaction buttons are present (re-add if missing after crash)
+              await msg.react('⭕').catch(() => {});
+              await msg.react('❌').catch(() => {});
+              // Check for moderator reactions added while offline
+              for (const [, rxn] of msg.reactions.cache) {
+                const emojiName = rxn.emoji.name;
+                const approve = emojiName === '⭕';
+                const doReject = emojiName === '❌';
+                if (!approve && !doReject) continue;
+                const reactors = await rxn.users.fetch();
+                const guild = djs.guilds.cache.get(GUILD_ID!);
+                let actor: { id: string } | undefined;
+                for (const [, u] of reactors) {
+                  if (u.id === djs.user?.id) continue;
+                  if (
+                    MODERATOR_MEMBERS.length > 0 ||
+                    MODERATOR_ROLES.length > 0
+                  ) {
+                    if (MODERATOR_MEMBERS.includes(u.id)) {
+                      actor = u;
+                      break;
+                    }
+                    if (MODERATOR_ROLES.length > 0 && guild) {
+                      const member = await guild.members
+                        .fetch(u.id)
+                        .catch(() => null);
+                      if (
+                        member &&
+                        MODERATOR_ROLES.some((r) => member.roles.cache.has(r))
+                      ) {
+                        actor = u;
+                        break;
+                      }
+                    }
+                  } else {
+                    actor = u;
+                    break;
+                  }
+                }
+                if (!actor) continue;
+                const stored = await loadRequest(requestId);
+                if (!stored || stored.outcome) break;
+                const { guild_id, user_id } = stored.raw.request;
+                console.log(
+                  `[startup] processing offline reaction ${emojiName} on ${requestId} by ${actor.id}`,
+                );
+                try {
+                  if (approve) {
+                    await jr.approve(guild_id, user_id);
+                    stored.outcome = 'APPROVED';
+                  } else {
+                    await jr.reject(guild_id, user_id);
+                    stored.outcome = 'REJECTED';
+                  }
+                  stored.outcomeAt = new Date().toISOString();
+                  stored.outcomeBy = actor.id;
+                  await saveRequest(requestId, stored);
+                  messageMap.delete(msgId);
+                  await textChannel
+                    .send({
+                      content: `${approve ? '✅ Approved' : '❌ Rejected'} — ${stored.applicant?.username ?? user_id}`,
+                      reply: { messageReference: msgId },
+                      allowedMentions: { parse: [], repliedUser: false },
+                    })
+                    .catch(() => {});
+                } catch (e) {
+                  console.error('[startup] offline reaction action failed:', e);
+                }
+                break;
+              }
+            } catch (e) {
+              console.warn(
+                `[startup] could not process message ${msgId}:`,
+                (e as Error).message,
+              );
+            }
+          }
+        }
+      } catch (e) {
+        console.warn('[startup] reaction check failed:', (e as Error).message);
+      }
+    }
   });
   jr.on('disconnect', (c, r) => console.warn('[jr] disconnected:', c, r));
   jr.on('error', (e) => console.error('[jr] error:', e));
@@ -227,7 +326,9 @@ async function main(): Promise<void> {
   });
 
   // ---- Handle join request (CREATE or UPDATE with SUBMITTED status) ----
-  const handleJoinRequest = async (payload: GatewayJoinRequestCreatePayload) => {
+  const handleJoinRequest = async (
+    payload: GatewayJoinRequestCreatePayload,
+  ) => {
     if (payload.guild_id !== GUILD_ID) return;
     if (payload.status !== 'SUBMITTED') return;
 
@@ -236,7 +337,7 @@ async function main(): Promise<void> {
 
     const stored: StoredRequest = { raw: payload };
     await saveRequest(request.id, stored).catch((e) =>
-      console.error('[joinRequest] save failed:', e)
+      console.error('[joinRequest] save failed:', e),
     );
 
     // Extract user info from the gateway payload (no need to fetch separately)
@@ -267,12 +368,15 @@ async function main(): Promise<void> {
     try {
       const channel = await djs.channels.fetch(CHANNEL_ID!);
       if (!channel || !channel.isText()) {
-        throw new Error(`Channel ${CHANNEL_ID} is not text-based or not accessible.`);
+        throw new Error(
+          `Channel ${CHANNEL_ID} is not text-based or not accessible.`,
+        );
       }
 
       const sus = await isSusUser(request.user_id);
-      const content = formatRequestMessage(request, stored.applicant)
-        + (sus ? formatSusWarning() : '');
+      const content =
+        formatRequestMessage(request, stored.applicant) +
+        (sus ? formatSusWarning() : '');
 
       const notif = await (channel as TextBasedChannel).send({
         content,
@@ -283,6 +387,18 @@ async function main(): Promise<void> {
       messageMap.set(notif.id, request.id);
       await saveRequest(request.id, stored);
       console.log(`[joinRequest] posted notification ${notif.id}`);
+
+      // Add reaction buttons for approve/reject
+      await notif
+        .react('⭕')
+        .catch((e: Error) =>
+          console.warn('[joinRequest] react ⭕ failed:', e.message),
+        );
+      await notif
+        .react('❌')
+        .catch((e: Error) =>
+          console.warn('[joinRequest] react ❌ failed:', e.message),
+        );
 
       // ---- Auto-reject: Q5 (index 1) の回答が「はい」(0番目) なら自動拒否 ----
       const q5 = request.form_responses[4];
@@ -317,83 +433,91 @@ async function main(): Promise<void> {
   jr.on('joinRequest', handleJoinRequest);
   jr.on('joinRequestUpdate', handleJoinRequest);
 
-  // ---- Reply with y/n: approve/reject via jr ----
-  djs.on('messageCreate', async (msg) => {
-    if (msg.author.bot) return;
-    if (msg.guildId !== GUILD_ID) return;
-    if (msg.channelId !== CHANNEL_ID) return;
+  // ---- Reaction ⭕/❌: approve/reject via jr ----
+  djs.on('messageReactionAdd', async (rawReaction, user) => {
+    if (user.id === djs.user?.id) return;
+    if (rawReaction.message.guildId !== GUILD_ID) return;
+    if (rawReaction.message.channelId !== CHANNEL_ID) return;
 
-    const refId = msg.reference?.messageId;
-    if (!refId) return;
-
-    const requestId = messageMap.get(refId);
+    const msgId = rawReaction.message.id;
+    const requestId = messageMap.get(msgId);
     if (!requestId) return;
+
+    // Resolve partial reaction
+    const reaction = rawReaction.partial
+      ? await rawReaction.fetch().catch(() => null)
+      : rawReaction;
+    if (!reaction) return;
+
+    const emojiName = reaction.emoji.name;
+    const approve = emojiName === '⭕';
+    const doReject = emojiName === '❌';
+    if (!approve && !doReject) return;
 
     const stored = await loadRequest(requestId);
     if (!stored || stored.outcome) return;
 
     if (MODERATOR_MEMBERS.length > 0 || MODERATOR_ROLES.length > 0) {
-      const memberAllowed = MODERATOR_MEMBERS.includes(msg.author.id);
-      const roleAllowed = MODERATOR_ROLES.some((r) =>
-        msg.member?.roles.cache.has(r) ?? false
-      );
+      const memberAllowed = MODERATOR_MEMBERS.includes(user.id);
+      let roleAllowed = false;
+      if (MODERATOR_ROLES.length > 0) {
+        try {
+          const guild = djs.guilds.cache.get(GUILD_ID!);
+          const member = await guild?.members.fetch(user.id);
+          roleAllowed = MODERATOR_ROLES.some(
+            (r) => member?.roles.cache.has(r) ?? false,
+          );
+        } catch {
+          /* ignore */
+        }
+      }
       if (!memberAllowed && !roleAllowed) {
-        console.log(
-          `[reply] ignoring non-moderator ${msg.author.id} (${msg.author.username})`
-        );
+        console.log(`[reaction] ignoring non-moderator ${user.id}`);
         return;
       }
     }
 
-    const content = msg.content.trim();
-    const lower = content.toLowerCase();
-    const approve = lower === 'y' || lower === 'yes' || lower === '承認';
-    // reject: "n", "no", "拒否" optionally followed by a space and rejection reason
-    const rejectMatch = content.match(/^(?:n|no|拒否)(?:\s+(.+))?$/is);
-    const reject = rejectMatch !== null;
-    if (!approve && !reject) return;
-
-    const rejectionReason = rejectMatch?.[1]?.trim() || undefined;
-
     const { guild_id, user_id } = stored.raw.request;
-    console.log(`[reply] ${approve ? 'approving' : 'rejecting'} request ${requestId} (guild=${guild_id}, user=${user_id})${rejectionReason ? ` reason: ${rejectionReason}` : ''}`);
+    console.log(
+      `[reaction] ${approve ? 'approving' : 'rejecting'} request ${requestId} by ${user.id}`,
+    );
 
+    const channel = await djs.channels.fetch(CHANNEL_ID!).catch(() => null);
     try {
       if (approve) {
         await jr.approve(guild_id, user_id);
         stored.outcome = 'APPROVED';
-        console.log(`[reply] approved ${requestId}`);
+        console.log(`[reaction] approved ${requestId}`);
       } else {
-        await jr.reject(guild_id, user_id, rejectionReason);
+        await jr.reject(guild_id, user_id);
         stored.outcome = 'REJECTED';
-        stored.rejectionReason = rejectionReason;
-        console.log(`[reply] rejected ${requestId}${rejectionReason ? ` (reason: ${rejectionReason})` : ''}`);
+        console.log(`[reaction] rejected ${requestId}`);
       }
       stored.outcomeAt = new Date().toISOString();
-      stored.outcomeBy = msg.author.id;
+      stored.outcomeBy = user.id;
       await saveRequest(requestId, stored);
-      messageMap.delete(refId);
+      messageMap.delete(msgId);
 
-      await msg
-        .reply({
-          content: `${approve ? '✅ Approved' : '❌ Rejected'} — ${
-            stored.applicant?.username ?? user_id
-          }${rejectionReason ? `\n> 理由: ${rejectionReason}` : ''}`,
-          allowedMentions: { parse: [], repliedUser: false },
-        })
-        .catch(() => {
-          /* best-effort ack */
-        });
+      if (channel?.isText()) {
+        await (channel as TextBasedChannel)
+          .send({
+            content: `${approve ? '✅ Approved' : '❌ Rejected'} — ${stored.applicant?.username ?? user_id}`,
+            reply: { messageReference: msgId },
+            allowedMentions: { parse: [], repliedUser: false },
+          })
+          .catch(() => {});
+      }
     } catch (e) {
-      console.error('[reply] action failed:', e);
-      await msg
-        .reply({
-          content: `⚠️ Failed: ${(e as Error).message}`,
-          allowedMentions: { parse: [], repliedUser: false },
-        })
-        .catch(() => {
-          /* ignore */
-        });
+      console.error('[reaction] action failed:', e);
+      if (channel?.isText()) {
+        await (channel as TextBasedChannel)
+          .send({
+            content: `⚠️ Failed: ${(e as Error).message}`,
+            reply: { messageReference: msgId },
+            allowedMentions: { parse: [], repliedUser: false },
+          })
+          .catch(() => {});
+      }
     }
   });
 
@@ -402,9 +526,12 @@ async function main(): Promise<void> {
 
   // ---- Startup diagnostic: check REST API access & pending requests ----
   try {
-    const pending = await jr.getJoinRequests(GUILD_ID!, { status: 'SUBMITTED', limit: 5 });
+    const pending = await jr.getJoinRequests(GUILD_ID!, {
+      status: 'SUBMITTED',
+      limit: 5,
+    });
     console.log(
-      `[startup] REST check OK — ${pending.guild_join_requests.length} pending request(s) found via API`
+      `[startup] REST check OK — ${pending.guild_join_requests.length} pending request(s) found via API`,
     );
     for (const r of pending.guild_join_requests) {
       console.log(`  - request ${r.id} from user ${r.user_id} (${r.status})`);
@@ -412,7 +539,7 @@ async function main(): Promise<void> {
   } catch (e) {
     console.error(`[startup] REST check FAILED — ${(e as Error).message}`);
     console.error(
-      '[startup] The token may lack KICK_MEMBERS permission or join requests are not enabled on this guild.'
+      '[startup] The token may lack KICK_MEMBERS permission or join requests are not enabled on this guild.',
     );
   }
 
