@@ -31,7 +31,7 @@ if (!TOKEN || !GUILD_ID || !CHANNEL_ID) {
 }
 
 // ---- Storage ----
-// Built file lives in app/dist/, source in app/ — both resolve requests/ at app/requests/.
+// Built file lives in app/dist/, source in app/src/ — both resolve requests/ at app/requests/.
 const REQUESTS_DIR = path.resolve(import.meta.dirname, '..', 'requests');
 
 interface StoredApplicant {
@@ -284,11 +284,11 @@ async function main(): Promise<void> {
       await saveRequest(request.id, stored);
       console.log(`[joinRequest] posted notification ${notif.id}`);
 
-      // ---- Auto-reject: Q2 (index 1) の回答が「はい」(0番目) なら自動拒否 ----
-      const q2 = request.form_responses[1];
-      if (q2?.field_type === 'MULTIPLE_CHOICE' && q2.response === 0) {
-        const reason = '[自動拒否されました] "ガクチカ"稼ぎ対策';
-        console.log(`[auto-reject] ${request.id} — Q2 answered "はい"`);
+      // ---- Auto-reject: Q5 (index 1) の回答が「はい」(0番目) なら自動拒否 ----
+      const q5 = request.form_responses[4];
+      if (q5?.field_type === 'MULTIPLE_CHOICE' && q5.response === 0) {
+        const reason = '[自動拒否されました]';
+        console.log(`[auto-reject] ${request.id} — Q5 answered "はい"`);
         try {
           await jr.reject(request.guild_id, request.user_id, reason);
           stored.outcome = 'REJECTED';
