@@ -13,7 +13,7 @@
     "format": "prettier --write ./src",
     "typecheck": "tsc --noEmit",
     "register": "npm run build && pm2 start ecosystem.config.cjs",
-    "restart": "npm run build && pm2 restart discord-join-requests"
+    "restart": "npm run build && pm2 restart discord-join-requests --update-env"
   },
   "dependencies": {
     "debug": "^4.4.0",
