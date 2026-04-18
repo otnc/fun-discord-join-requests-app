@@ -10,6 +10,7 @@
     "start": "node --env-file-if-exists=.env dist/index.mjs",
     "predev": "npm run build",
     "dev": "node --env-file-if-exists=.env.local dist/index.mjs",
+    "format": "prettier --write ./src",
     "typecheck": "tsc --noEmit",
     "register": "npm run build && pm2 start ecosystem.config.cjs",
     "restart": "npm run build && pm2 restart discord-join-requests"
@@ -22,6 +23,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.19.17",
+    "prettier": "^3.8.3",
     "tsdown": "^0.21.8",
     "typescript": "^6.0.2"
   }
