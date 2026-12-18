@@ -1,12 +1,16 @@
 import 'dotenv/config';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { Client, type TextBasedChannel } from 'discord.js-selfbot-youtsuho-v13';
+import { Client } from 'discord.js-selfbot-youtsuho-v13';
 import {
-  FormResponse,
-  GatewayJoinRequestCreatePayload,
-  JoinRequest,
+  DiscordAPIError,
+  DiscordErrorCode,
+  FormFieldType,
   JoinRequestsClient,
+  JoinRequestStatus,
+  type FormResponse,
+  type GatewayJoinRequestPayload,
+  type JoinRequest,
 } from 'discord-join-requests';
 
 // ---- Env ----
@@ -43,8 +47,11 @@ interface StoredApplicant {
 }
 
 interface StoredRequest {
-  /** Raw GUILD_JOIN_REQUEST_CREATE payload from Discord */
-  raw: GatewayJoinRequestCreatePayload;
+  /**
+   * Kept in the GUILD_JOIN_REQUEST_CREATE payload shape so files written by
+   * discord-join-requests 0.0.x stay readable.
+   */
+  raw: GatewayJoinRequestPayload;
   /** Applicant user info fetched via discord.js-selfbot */
   applicant?: StoredApplicant;
   /** Message ID of the notification posted to CHANNEL_ID */
@@ -135,24 +142,14 @@ async function isSusUser(userId: string): Promise<boolean> {
 
 // ---- Message formatting ----
 function formatAnswer(fr: FormResponse): string {
-  if (fr.field_type === 'MULTIPLE_CHOICE') {
-    // values array takes priority; fall back to response as index into choices
-    if (fr.values && fr.values.length > 0) {
-      return fr.values.join(', ');
-    }
-    if (typeof fr.response === 'number' && fr.choices) {
-      return fr.choices[fr.response] ?? '(unknown choice)';
-    }
-    if (typeof fr.response === 'string' && fr.response.trim()) {
-      return fr.response;
-    }
-    return '(no selection)';
-  }
-  if (fr.field_type === 'TERMS') {
+  if (fr.type === FormFieldType.Terms) {
     return '✔ Agreed';
   }
-  const text = typeof fr.response === 'string' ? fr.response.trim() : '';
-  return text || '(no answer)';
+  const text = fr.answer?.trim();
+  if (text) return text;
+  return fr.type === FormFieldType.MultipleChoice
+    ? '(no selection)'
+    : '(no answer)';
 }
 
 function formatRequestMessage(
@@ -164,22 +161,22 @@ function formatRequestMessage(
 
   const name = applicant
     ? applicant.global_name || applicant.username
-    : `User ${request.user_id}`;
-  lines.push(`**User:** ${name} (\`${request.user_id}\`)`);
+    : `User ${request.userId}`;
+  lines.push(`**User:** ${name} (\`${request.userId}\`)`);
   if (applicant?.username && applicant.username !== name) {
     lines.push(`**Username:** \`${applicant.username}\``);
   }
   lines.push(`**Request ID:** \`${request.id}\``);
   lines.push(
-    `**Submitted:** <t:${Math.floor(new Date(request.created_at).getTime() / 1000)}:R>`,
+    `**Submitted:** <t:${Math.floor(request.createdAt.getTime() / 1000)}:R>`,
   );
   lines.push('');
 
-  if (request.form_responses.length === 0) {
+  if (request.responses.length === 0) {
     lines.push('_No form responses._');
   } else {
     lines.push('**Answers:**');
-    request.form_responses.forEach((fr, i) => {
+    request.responses.forEach((fr, i) => {
       lines.push(`**Q${i + 1}.** ${fr.label}`);
       lines.push(`> ${formatAnswer(fr).split('\n').join('\n> ')}`);
     });
@@ -207,17 +204,18 @@ async function main(): Promise<void> {
   // Gateway + messaging: discord.js-selfbot-youtsuho-v13
   const djs = new Client({});
   // Join-request specific: our library (separate gateway + REST for approve/reject)
-  const jr = new JoinRequestsClient({ token: TOKEN! });
+  const jr = new JoinRequestsClient();
+  // Re-subscribed automatically after every reconnect
+  jr.subscribe(GUILD_ID!, CHANNEL_ID!);
 
   djs.once('ready', () => {
     console.log(`[djs] logged in as ${djs.user?.tag ?? '(unknown)'}`);
   });
 
   jr.on('ready', async () => {
-    console.log('[jr] join-request gateway ready');
-    // Subscribe to the target guild so we receive GUILD_JOIN_REQUEST_CREATE
-    jr.subscribeGuild(GUILD_ID!, CHANNEL_ID!);
-    console.log(`[jr] subscribed to guild ${GUILD_ID}`);
+    console.log(
+      `[jr] join-request gateway ready, subscribed to guild ${GUILD_ID}`,
+    );
 
     // ---- Check pending messages for reactions added while offline ----
     if (messageMap.size > 0) {
@@ -227,7 +225,7 @@ async function main(): Promise<void> {
       try {
         const channel = await djs.channels.fetch(CHANNEL_ID!);
         if (channel?.isText()) {
-          const textChannel = channel as TextBasedChannel;
+          const textChannel = channel;
           for (const [msgId, requestId] of [...messageMap]) {
             try {
               const msg = await textChannel.messages.fetch(msgId);
@@ -279,10 +277,10 @@ async function main(): Promise<void> {
                 );
                 try {
                   if (approve) {
-                    await jr.approve(guild_id, user_id);
+                    await jr.joinRequests.approve(guild_id, user_id);
                     stored.outcome = 'APPROVED';
                   } else {
-                    await jr.reject(guild_id, user_id);
+                    await jr.joinRequests.reject(guild_id, user_id);
                     stored.outcome = 'REJECTED';
                   }
                   stored.outcomeAt = new Date().toISOString();
@@ -314,28 +312,34 @@ async function main(): Promise<void> {
       }
     }
   });
-  jr.on('disconnect', (c, r) => console.warn('[jr] disconnected:', c, r));
+  jr.on('disconnect', (code, reason, willReconnect) =>
+    console.warn('[jr] disconnected:', code, reason, { willReconnect }),
+  );
+  jr.on('resumed', () => console.log('[jr] resumed'));
   jr.on('error', (e) => console.error('[jr] error:', e));
 
   // ---- Debug: log all dispatch events from our gateway ----
-  jr.on('dispatch', (event, data) => {
-    console.log(`[jr:dispatch] ${event}`);
+  jr.on('raw', (event, data) => {
+    console.log(`[jr:raw] ${event}`);
     if (event.includes('JOIN_REQUEST')) {
-      console.log(`[jr:dispatch:data]`, JSON.stringify(data, null, 2));
+      console.log(`[jr:raw:data]`, JSON.stringify(data, null, 2));
     }
   });
 
   // ---- Handle join request (CREATE or UPDATE with SUBMITTED status) ----
-  const handleJoinRequest = async (
-    payload: GatewayJoinRequestCreatePayload,
-  ) => {
-    if (payload.guild_id !== GUILD_ID) return;
-    if (payload.status !== 'SUBMITTED') return;
+  const handleJoinRequest = async (request: JoinRequest) => {
+    if (request.guildId !== GUILD_ID) return;
+    if (!request.pending) return;
 
-    const { request } = payload;
-    console.log(`[joinRequest] ${request.id} from user ${request.user_id}`);
+    console.log(`[joinRequest] ${request.id} from user ${request.userId}`);
 
-    const stored: StoredRequest = { raw: payload };
+    const stored: StoredRequest = {
+      raw: {
+        guild_id: request.guildId,
+        status: request.status,
+        request: request.raw,
+      },
+    };
     await saveRequest(request.id, stored).catch((e) =>
       console.error('[joinRequest] save failed:', e),
     );
@@ -345,14 +349,14 @@ async function main(): Promise<void> {
       stored.applicant = {
         id: request.user.id,
         username: request.user.username,
-        global_name: request.user.global_name ?? null,
-        discriminator: request.user.discriminator,
+        global_name: request.user.globalName,
+        discriminator: request.user.raw.discriminator,
         avatar: request.user.avatar,
       };
     } else {
       // Fallback: try fetching via discord.js-selfbot
       try {
-        const user = await djs.users.fetch(request.user_id);
+        const user = await djs.users.fetch(request.userId);
         stored.applicant = {
           id: user.id,
           username: user.username,
@@ -373,12 +377,12 @@ async function main(): Promise<void> {
         );
       }
 
-      const sus = await isSusUser(request.user_id);
+      const sus = await isSusUser(request.userId);
       const content =
         formatRequestMessage(request, stored.applicant) +
         (sus ? formatSusWarning() : '');
 
-      const notif = await (channel as TextBasedChannel).send({
+      const notif = await channel.send({
         content,
         allowedMentions: { parse: [] },
       });
@@ -400,23 +404,27 @@ async function main(): Promise<void> {
           console.warn('[joinRequest] react ❌ failed:', e.message),
         );
 
-      // ---- Auto-reject: Q5 (index 1) の回答が「はい」(0番目) なら自動拒否 ----
-      const q5 = request.form_responses[4];
-      if (q5?.field_type === 'MULTIPLE_CHOICE' && q5.response === 0) {
+      // ---- Auto-reject: Q5 (index 4) の回答が「はい」(0番目の選択肢) なら自動拒否 ----
+      const q5 = request.responses[4];
+      if (
+        q5?.type === FormFieldType.MultipleChoice &&
+        q5.answer !== null &&
+        q5.answer === q5.choices[0]
+      ) {
         const reason = '[自動拒否されました]';
         console.log(`[auto-reject] ${request.id} — Q5 answered "はい"`);
         try {
-          await jr.reject(request.guild_id, request.user_id, reason);
+          await request.reject(reason);
           stored.outcome = 'REJECTED';
           stored.rejectionReason = reason;
           stored.outcomeAt = new Date().toISOString();
           stored.outcomeBy = 'auto';
           await saveRequest(request.id, stored);
           messageMap.delete(notif.id);
-          await addSusUser(request.user_id);
+          await addSusUser(request.userId);
 
-          await (channel as TextBasedChannel).send({
-            content: `🤖 **自動拒否** — ${stored.applicant?.username ?? request.user_id}\n> 理由: ${reason}`,
+          await channel.send({
+            content: `🤖 **自動拒否** — ${stored.applicant?.username ?? request.userId}\n> 理由: ${reason}`,
             reply: { messageReference: notif.id },
             allowedMentions: { parse: [], repliedUser: false },
           });
@@ -430,7 +438,7 @@ async function main(): Promise<void> {
     }
   };
 
-  jr.on('joinRequest', handleJoinRequest);
+  jr.on('joinRequestCreate', handleJoinRequest);
   jr.on('joinRequestUpdate', handleJoinRequest);
 
   // ---- Reaction ⭕/❌: approve/reject via jr ----
@@ -485,11 +493,11 @@ async function main(): Promise<void> {
     const channel = await djs.channels.fetch(CHANNEL_ID!).catch(() => null);
     try {
       if (approve) {
-        await jr.approve(guild_id, user_id);
+        await jr.joinRequests.approve(guild_id, user_id);
         stored.outcome = 'APPROVED';
         console.log(`[reaction] approved ${requestId}`);
       } else {
-        await jr.reject(guild_id, user_id);
+        await jr.joinRequests.reject(guild_id, user_id);
         stored.outcome = 'REJECTED';
         console.log(`[reaction] rejected ${requestId}`);
       }
@@ -499,7 +507,7 @@ async function main(): Promise<void> {
       messageMap.delete(msgId);
 
       if (channel?.isText()) {
-        await (channel as TextBasedChannel)
+        await channel
           .send({
             content: `${approve ? '✅ Approved' : '❌ Rejected'} — ${stored.applicant?.username ?? user_id}`,
             reply: { messageReference: msgId },
@@ -510,7 +518,7 @@ async function main(): Promise<void> {
     } catch (e) {
       console.error('[reaction] action failed:', e);
       if (channel?.isText()) {
-        await (channel as TextBasedChannel)
+        await channel
           .send({
             content: `⚠️ Failed: ${(e as Error).message}`,
             reply: { messageReference: msgId },
@@ -522,25 +530,31 @@ async function main(): Promise<void> {
   });
 
   await djs.login(TOKEN!);
-  jr.connect();
+  await jr.login(TOKEN!);
 
   // ---- Startup diagnostic: check REST API access & pending requests ----
   try {
-    const pending = await jr.getJoinRequests(GUILD_ID!, {
-      status: 'SUBMITTED',
+    const pending = await jr.joinRequests.fetch(GUILD_ID!, {
+      status: JoinRequestStatus.Submitted,
       limit: 5,
     });
     console.log(
-      `[startup] REST check OK — ${pending.guild_join_requests.length} pending request(s) found via API`,
+      `[startup] REST check OK — ${pending.length} pending request(s) found via API`,
     );
-    for (const r of pending.guild_join_requests) {
-      console.log(`  - request ${r.id} from user ${r.user_id} (${r.status})`);
+    for (const r of pending) {
+      console.log(`  - request ${r.id} from user ${r.userId} (${r.status})`);
     }
   } catch (e) {
     console.error(`[startup] REST check FAILED — ${(e as Error).message}`);
-    console.error(
-      '[startup] The token may lack KICK_MEMBERS permission or join requests are not enabled on this guild.',
-    );
+    if (e instanceof DiscordAPIError) {
+      if (e.code === DiscordErrorCode.UnknownGuildMemberVerificationForm) {
+        console.error('[startup] Join requests are not enabled on this guild.');
+      } else if (e.status === 403) {
+        console.error(
+          '[startup] The token lacks KICK_MEMBERS permission in this guild.',
+        );
+      }
+    }
   }
 
   const shutdown = () => {
