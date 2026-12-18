@@ -3,11 +3,13 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { Client } from 'discord.js-selfbot-youtsuho-v13';
 import {
+  ClientIdentity,
   DiscordAPIError,
   DiscordErrorCode,
   FormFieldType,
   JoinRequestsClient,
   JoinRequestStatus,
+  type ClientProperties,
   type FormResponse,
   type GatewayJoinRequestPayload,
   type JoinRequest,
@@ -195,27 +197,107 @@ function formatSusWarning(): string {
   ].join('\n');
 }
 
+// ---- Client identity ----
+const GREASY_CHARS = [' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_'];
+const GREASED_VERSIONS = ['8', '99', '24'];
+const BRAND_ORDERS = [
+  [0, 1, 2],
+  [0, 2, 1],
+  [1, 0, 2],
+  [1, 2, 0],
+  [2, 0, 1],
+  [2, 1, 0],
+];
+
+/**
+ * The `Sec-CH-UA` header Chrome sends for a major version. The fake brand and
+ * the brand order follow Chromium's greasing in
+ * components/embedder_support/user_agent_utils.cc; 131 gives exactly what
+ * Chrome 131 sends.
+ */
+function secChUa(chromeMajorVersion: number): string {
+  const major = chromeMajorVersion;
+  const brands = [
+    [
+      `Not${GREASY_CHARS[major % 11]}A${GREASY_CHARS[(major + 1) % 11]}Brand`,
+      GREASED_VERSIONS[major % 3],
+    ],
+    ['Chromium', String(major)],
+    ['Google Chrome', String(major)],
+  ];
+  const ordered: string[][] = [];
+  BRAND_ORDERS[major % 6].forEach((position, i) => {
+    ordered[position] = brands[i];
+  });
+  return ordered
+    .map(([brand, version]) => `"${brand}";v="${version}"`)
+    .join(', ');
+}
+
 // ---- Main ----
 async function main(): Promise<void> {
   await ensureDir();
   const messageMap = await loadMessageMap();
   console.log(`[startup] restored ${messageMap.size} pending notification(s)`);
 
-  // Gateway + messaging: discord.js-selfbot-youtsuho-v13
-  const djs = new Client({});
-  // Join-request specific: our library (separate gateway + REST for approve/reject)
-  const jr = new JoinRequestsClient();
-  // Re-subscribed automatically after every reconnect
-  jr.subscribe(GUILD_ID!, CHANNEL_ID!);
+  // The account's only Gateway session is discord.js-selfbot's. Two sessions
+  // with different client identities on one token are a likely reason Discord
+  // invalidated earlier tokens, so discord-join-requests only does REST here.
+  //
+  // The selfbot's bundled identity is a desktop client from an old build, so
+  // both clients describe the current web client in Chrome instead. It is
+  // resolved once per process, as a browser tab keeps its build until reloaded.
+  const identity = new ClientIdentity();
+  identity.on('debug', (message) => console.log('[identity]', message));
+  const { properties, userAgent } = await identity.get();
+  const chromeMajorVersion = Number.parseInt(properties.browser_version, 10);
+  console.log(
+    `[identity] Chrome ${chromeMajorVersion}, build ${properties.client_build_number}`,
+  );
 
-  djs.once('ready', () => {
-    console.log(`[djs] logged in as ${djs.user?.tag ?? '(unknown)'}`);
+  const djs = new Client({
+    http: {
+      headers: {
+        'User-Agent': userAgent,
+        // The selfbot otherwise sends the client hints of Electron's Chromium 134
+        'sec-ch-ua': secChUa(chromeMajorVersion),
+      },
+    },
+  });
+  // Replaced instead of passed to the constructor, which would merge it with
+  // the desktop defaults and keep their desktop-only fields.
+  djs.options.ws!.properties = { ...properties };
+  // The selfbot sends this object as its IDENTIFY properties and its
+  // X-Super-Properties, so jr's REST requests describe the same client.
+  const jr = new JoinRequestsClient({
+    properties: djs.options.ws!.properties as Partial<ClientProperties>,
+  });
+  jr.rest.setToken(TOKEN!);
+
+  djs.on('raw', (packet: { t?: string | null; d: unknown }) => {
+    if (packet.t) jr.handleDispatch(packet.t, packet.d);
   });
 
-  jr.on('ready', async () => {
-    console.log(
-      `[jr] join-request gateway ready, subscribed to guild ${GUILD_ID}`,
-    );
+  // Join-request events arrive only after opcode 14 subscribes to the guild.
+  // A new or resumed session forgets the subscription, so send it each time.
+  const subscribeGuild = () => {
+    djs.ws.broadcast({
+      op: 14,
+      d: {
+        guild_id: GUILD_ID,
+        typing: true,
+        activities: true,
+        threads: true,
+        channels: { [CHANNEL_ID!]: [[0, 99]] },
+      },
+    });
+    console.log(`[djs] subscribed to guild ${GUILD_ID}`);
+  };
+  djs.on('shardReady', subscribeGuild);
+  djs.on('shardResume', subscribeGuild);
+
+  djs.once('ready', async () => {
+    console.log(`[djs] logged in as ${djs.user?.tag ?? '(unknown)'}`);
 
     // ---- Check pending messages for reactions added while offline ----
     if (messageMap.size > 0) {
@@ -312,13 +394,13 @@ async function main(): Promise<void> {
       }
     }
   });
-  jr.on('disconnect', (code, reason, willReconnect) =>
-    console.warn('[jr] disconnected:', code, reason, { willReconnect }),
+  djs.on('shardDisconnect', (event, shardId) =>
+    console.warn(`[djs] shard ${shardId} disconnected:`, event.code),
   );
-  jr.on('resumed', () => console.log('[jr] resumed'));
+  jr.on('debug', (message) => console.log('[jr:debug]', message));
   jr.on('error', (e) => console.error('[jr] error:', e));
 
-  // ---- Debug: log all dispatch events from our gateway ----
+  // ---- Debug: log all dispatch events fed into jr ----
   jr.on('raw', (event, data) => {
     console.log(`[jr:raw] ${event}`);
     if (event.includes('JOIN_REQUEST')) {
@@ -530,7 +612,6 @@ async function main(): Promise<void> {
   });
 
   await djs.login(TOKEN!);
-  await jr.login(TOKEN!);
 
   // ---- Startup diagnostic: check REST API access & pending requests ----
   try {
